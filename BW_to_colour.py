@@ -1,141 +1,206 @@
+"""Automatic black-and-white image colorization.
 
-from keras import layers
-from keras.models import Sequential
-from keras.layers.core import Dense, Dropout, Activation, Flatten
-from keras.layers.convolutional import Convolution2D, MaxPooling2D, Conv2DTranspose, ZeroPadding2D
-from keras.utils import np_utils
-from keras.preprocessing.image import img_to_array
-from keras import backend as K
-from keras.layers.convolutional import UpSampling2D
-#from keras import optimizers
-import matplotlib.pyplot as plt
-import numpy as np
-import os
-from PIL import Image 
-import theano
-theano.config.optimizer="None"
-from sklearn.cross_validation import train_test_split
-#os.chdir("/media/nandan/local disk F")
+Implements inference for Zhang, Isola, and Efros, "Colorful Image
+Colorization" (ECCV 2016), using their released Caffe model through OpenCV.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import sys
+import urllib.request
+from pathlib import Path
+from typing import Final
+
 import cv2
-import os
-from PIL import Image
-#x = np.zeros(shape=(64,64))
-num=43
-m,n=96,96
-path1="imagenet1"
-num_image = os.listdir(path1)
-epsilon = 0.001                         #used in loss function MSE
-
-# loading images and saving it in its B&W and Colour part
-def load_images_from_folder(folder):
-    images = []
-    gray = []
-    colour = []
-    for filename in os.listdir(folder):
-        img = cv2.imread(os.path.join(folder,filename), )
-        img = cv2.resize(img,(m,n))
-        #img = cv2.cvtColor(img, cv2.COLOR_BGR2LAB)
-        l,u,v  = cv2.split(img)
-        u_v = cv2.merge((u,v))
-        if img is not None:
-        	gray.append(l[:])
-        	colour.append(u_v[:])
-        	images.append(img[:])
-    return gray,colour,images
-
-#Finding the mean square error
-def MSE(y_pred, y_out):
-	u_loss = np.add((y_pred[:,:,0]-y_out[:,:,0])**2)
-	v_loss = np.add((y_pred[:,:,1]-y_out[:,:,1])**2)
-	loss = epsilon*( u_loss + v_loss)
-	return loss
+import numpy as np
 
 
-x_gray, y_colour, image1=load_images_from_folder(path1)
-x_gray=np.array(x_gray)
-y_colour=np.array(y_colour)
-y_colour = y_colour*0.196078431
-y_colour = y_colour.astype(int)
-
-x_gray=x_gray.reshape((num,m,n,1))
-y_colour=y_colour.reshape((num,m,n,2))
-y_colour=np.array(y_colour)
-
-test = x_gray[9]
-test = test.reshape((1,m,n,1))
-
-uv_1 = y_colour[:,:,:,0]
-a = np.amin(uv_1)
-print(a)
-uv_1 = uv_1.reshape((num, m, n, 1))
-
-batch_size= 32
-#nb_classes = 5      #no. of classes of output
-nb_epoch=20          # no. of iteration
-nb_filters=64
-np_pool=2
-nb_conv=3
+MODEL_FILES: Final[dict[str, str]] = {
+    "colorization_deploy_v2.prototxt": (
+        "https://raw.githubusercontent.com/richzhang/colorization/"
+        "caffe/colorization/models/colorization_deploy_v2.prototxt"
+    ),
+    "pts_in_hull.npy": (
+        "https://raw.githubusercontent.com/richzhang/colorization/"
+        "caffe/colorization/resources/pts_in_hull.npy"
+    ),
+    "colorization_release_v2.caffemodel": (
+        "https://huggingface.co/Varshithdharmaj/image-clorization/resolve/main/"
+        "colorization_release_v2.caffemodel"
+    ),
+}
+MODEL_SHA256: Final[dict[str, str]] = {
+    "colorization_release_v2.caffemodel": (
+        "f5af1e602646328c792e1094f9876fe9cd4c09ac46fa886e5708a1abc89137b1"
+    )
+}
 
 
-#Defining the Model
-model = Sequential()
-
-model.add(Convolution2D(nb_filters,nb_conv, strides=1, padding ='same' ,activation='relu', input_shape=(m,n,1)))
-model.add(Convolution2D(nb_filters,nb_conv, strides=1, padding ='same' ,activation='relu')) 
-model.add(MaxPooling2D(pool_size=(np_pool,np_pool)))
-
-
-model.add(Convolution2D(2*nb_filters,nb_conv, strides=1, padding ='same' ,activation='relu')) 
-model.add(Convolution2D(2*nb_filters,nb_conv, strides=1, padding ='same' ,activation='relu')) 
-model.add(MaxPooling2D(pool_size=(np_pool,np_pool)))
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
-model.add(Convolution2D(4*nb_filters,nb_conv, strides=1, padding ='same' ,activation='relu')) 
-model.add(Convolution2D(4*nb_filters,nb_conv, strides=1, padding ='same' ,activation='relu')) 
-model.add(MaxPooling2D(pool_size=(np_pool,np_pool)))
+def download_models(model_dir: str | Path = "models") -> dict[str, Path]:
+    """Download the paper authors' released model artifacts if absent."""
+    destination = Path(model_dir)
+    destination.mkdir(parents=True, exist_ok=True)
+    paths: dict[str, Path] = {}
 
-model.add(UpSampling2D(2))
-model.add(Conv2DTranspose(4*nb_filters,nb_conv, strides=1, padding ='same', activation='relu'))
-model.add(Conv2DTranspose(4*nb_filters,nb_conv, strides=1, padding ='same', activation='relu'))
+    for filename, url in MODEL_FILES.items():
+        target = destination / filename
+        paths[filename] = target
+        if target.is_file() and target.stat().st_size > 0:
+            expected = MODEL_SHA256.get(filename)
+            if expected is None or _sha256(target) == expected:
+                continue
+            raise OSError(f"Checksum mismatch for existing model file: {target}")
 
-model.add(UpSampling2D(2))
-model.add(Conv2DTranspose(2*nb_filters,nb_conv, strides=1, padding ='same', activation='relu'))
-model.add(Conv2DTranspose(2*nb_filters,nb_conv, strides=1, padding ='same', activation='relu'))
+        partial = target.with_suffix(target.suffix + ".part")
+        print(f"Downloading {filename} ...", file=sys.stderr)
+        try:
+            urllib.request.urlretrieve(url, partial)
+            expected = MODEL_SHA256.get(filename)
+            if expected is not None and _sha256(partial) != expected:
+                raise OSError(f"Checksum mismatch after downloading {filename}")
+            partial.replace(target)
+        except Exception:
+            partial.unlink(missing_ok=True)
+            raise
 
-model.add(UpSampling2D(2))
-model.add(Conv2DTranspose(nb_filters,nb_conv, strides=1, padding ='same', activation='relu'))
-model.add(Conv2DTranspose(nb_filters,nb_conv, strides=1, padding ='same', activation='relu'))
-model.add(Conv2DTranspose(2, nb_conv, strides=1, padding ='same', activation='relu'))
+    return paths
 
-# model.add(Flatten())
-# model.add(Dense(50))
-# model.add(Activation('relu'))
-# model.add(Dense(1))
 
-model.summary()
-#sgd = optimizers.SGD(lr=0.01, decay=1e-6, momentum=0.9, nesterov=True)
-model.compile(optimizer='rmsprop', loss='MSE', metrics=['accuracy'])
-model.fit(x_gray, y_colour, epochs=10, batch_size=120,validation_split=0.2 ) 
-# model.save_weights('weights')
+class Colorizer:
+    """Inference wrapper for the ECCV 2016 colorization network."""
 
-prediction = model.predict(test)
-test = test[0,:,:,0]
-print(test.shape)
-print(prediction.shape)
-u_pred = prediction[0,:,:,0]
-u_pred = u_pred*255/50
-v_pred = prediction[0,:,:,1]
-v_pred = v_pred*255/50
+    def __init__(self, model_dir: str | Path = "models") -> None:
+        model_dir = Path(model_dir)
+        prototxt = model_dir / "colorization_deploy_v2.prototxt"
+        weights = model_dir / "colorization_release_v2.caffemodel"
+        points_file = model_dir / "pts_in_hull.npy"
+        missing = [p for p in (prototxt, weights, points_file) if not p.is_file()]
+        if missing:
+            names = ", ".join(path.name for path in missing)
+            raise FileNotFoundError(
+                f"Missing model file(s): {names}. "
+                f"Run `python {Path(__file__).name} --download-model`."
+            )
 
-data1= test.reshape((m,n,1))
-data2= u_pred.reshape((m,n,1))
-data3= v_pred.reshape((m,n,1))
+        try:
+            read_caffe = cv2.dnn.readNetFromCaffe
+        except AttributeError as exc:
+            raise RuntimeError(
+                "OpenCV 5 removed Caffe model support. Install the compatible "
+                "version with `python -m pip install -r requirements.txt`."
+            ) from exc
+        self.net = read_caffe(str(prototxt), str(weights))
+        points = np.load(points_file)
+        if points.shape != (313, 2):
+            raise ValueError(
+                f"Expected 313 Lab color-bin centers, got shape {points.shape}"
+            )
 
-data11 = np.concatenate((data1,data2,data3),axis = 2)
-print(data11.shape)
-img = Image.fromarray(data11, 'RGB')
-img2 = Image.fromarray(image1[9],'RGB')
-img.save('abs.jpeg')
-img2.save('abs2.jpeg')
-# img.show()
+        class8_id = self.net.getLayerId("class8_ab")
+        conv8_id = self.net.getLayerId("conv8_313_rh")
+        self.net.getLayer(class8_id).blobs = [
+            points.transpose().reshape(2, 313, 1, 1).astype(np.float32)
+        ]
+        self.net.getLayer(conv8_id).blobs = [
+            np.full((1, 313), 2.606, dtype=np.float32)
+        ]
+
+    def colorize(self, gray: np.ndarray) -> np.ndarray:
+        """Colorize an 8-bit grayscale image and return an 8-bit BGR image."""
+        if not isinstance(gray, np.ndarray):
+            raise TypeError("gray must be a NumPy array")
+        if gray.ndim == 3:
+            if gray.shape[2] not in (3, 4):
+                raise ValueError("Input must have 1, 3, or 4 channels")
+            conversion = (
+                cv2.COLOR_BGRA2GRAY if gray.shape[2] == 4 else cv2.COLOR_BGR2GRAY
+            )
+            gray = cv2.cvtColor(gray, conversion)
+        if gray.ndim != 2:
+            raise ValueError("Input must be a two-dimensional grayscale image")
+        if gray.size == 0:
+            raise ValueError("Input image is empty")
+        if gray.dtype != np.uint8:
+            raise TypeError("Input image must have dtype uint8")
+
+        rgb = cv2.cvtColor(gray, cv2.COLOR_GRAY2RGB).astype(np.float32) / 255.0
+        original_l = cv2.cvtColor(rgb, cv2.COLOR_RGB2Lab)[:, :, 0]
+
+        network_rgb = cv2.resize(rgb, (224, 224), interpolation=cv2.INTER_AREA)
+        network_l = cv2.cvtColor(network_rgb, cv2.COLOR_RGB2Lab)[:, :, 0] - 50.0
+        self.net.setInput(cv2.dnn.blobFromImage(network_l))
+        predicted_ab = self.net.forward()[0].transpose(1, 2, 0)
+        predicted_ab = cv2.resize(
+            predicted_ab,
+            (gray.shape[1], gray.shape[0]),
+            interpolation=cv2.INTER_CUBIC,
+        )
+
+        lab = np.concatenate((original_l[:, :, None], predicted_ab), axis=2)
+        bgr = cv2.cvtColor(lab.astype(np.float32), cv2.COLOR_Lab2BGR)
+        return np.clip(np.rint(bgr * 255.0), 0, 255).astype(np.uint8)
+
+
+def colorize_file(
+    input_path: str | Path,
+    output_path: str | Path,
+    model_dir: str | Path = "models",
+) -> Path:
+    """Read, colorize, and save one image."""
+    input_path = Path(input_path)
+    output_path = Path(output_path)
+    gray = cv2.imread(str(input_path), cv2.IMREAD_GRAYSCALE)
+    if gray is None:
+        raise FileNotFoundError(f"Could not read input image: {input_path}")
+
+    result = Colorizer(model_dir).colorize(gray)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    if not cv2.imwrite(str(output_path), result):
+        raise OSError(f"Could not write output image: {output_path}")
+    return output_path
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Colorize a black-and-white image with Zhang et al. (ECCV 2016)."
+    )
+    parser.add_argument("input", nargs="?", type=Path, help="input image")
+    parser.add_argument("output", nargs="?", type=Path, help="output color image")
+    parser.add_argument("--model-dir", type=Path, default=Path("models"))
+    parser.add_argument(
+        "--download-model",
+        action="store_true",
+        help="download the authors' pretrained model into --model-dir",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.download_model:
+        download_models(args.model_dir)
+        print(f"Model files are ready in {args.model_dir}")
+        if args.input is None and args.output is None:
+            return 0
+    if args.input is None or args.output is None:
+        print("Both input and output paths are required.", file=sys.stderr)
+        return 2
+
+    output = colorize_file(args.input, args.output, args.model_dir)
+    print(f"Saved colorized image to {output}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
 
